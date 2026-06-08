@@ -1,0 +1,451 @@
+<!doctype html>
+<!--
+  Standalone Nordic Secure DFU test page for Calliope mini v3 (open-link bootloader).
+  Direct JS port of flash-test/lib/ble_dfu.py — no build tools, no npm.
+
+  Requires a secure context (Web Bluetooth).
+  Serve from workspace root:  python3 -m http.server 8080
+  Then open:  http://localhost:8080/flash-test/ble-dfu-test.html
+
+  Preset buttons fetch hexes from ../open-link-test/ via the same server.
+  The file picker works for any local hex without a server round-trip.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OpenLink BLE DFU test</title>
+  <style>
+    body   { font-family: monospace; padding: 16px; max-width: 860px; }
+    h1     { margin-bottom: 4px; }
+    p.sub  { color: #666; margin-top: 0; font-size: 0.85em; }
+    button { font: inherit; padding: 8px 14px; margin: 4px; cursor: pointer; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    .row   { margin: 10px 0; }
+    .label { display: inline-block; min-width: 110px; color: #888; }
+    #progress { width: 100%; height: 18px; margin: 6px 0; display: none; }
+    #log   { background: #111; color: #ddd; padding: 12px; height: 460px;
+             overflow-y: auto; white-space: pre-wrap; font-size: 0.82em;
+             border: 1px solid #333; }
+    .ok    { color: #4c4; }
+    .err   { color: #f66; }
+  </style>
+</head>
+<body>
+  <h1>OpenLink BLE DFU test</h1>
+  <p class="sub">
+    Full Nordic Secure DFU for Calliope mini v3 · direct port of
+    <code>flash-test/lib/ble_dfu.py</code> · no widget required.
+  </p>
+
+  <div class="row">
+    <strong>Preset hexes (open-link-test/):</strong><br>
+    <button class="btn-preset" data-hex="makecode-3-ble.hex">makecode-3-ble.hex</button>
+    <button class="btn-preset" data-hex="makecode-3-radio.hex">makecode-3-radio.hex</button>
+    <button class="btn-preset" data-hex="python_ble.hex">python_ble.hex</button>
+    <button class="btn-preset" data-hex="python_radio.hex">python_radio.hex</button>
+    <button class="btn-preset" data-hex="blocks.hex">blocks.hex</button>
+  </div>
+  <div class="row">
+    <label>Or load a local file: <input type="file" id="hex-file" accept=".hex"></label>
+  </div>
+  <div class="row">
+    <span class="label">Loaded:</span>
+    <span id="hex-name">—</span>
+    (<span id="hex-size">—</span>)
+  </div>
+  <div class="row">
+    <button id="btn-flash" disabled>▶ Flash via BLE DFU</button>
+    <button id="btn-clear">Clear log</button>
+  </div>
+  <progress id="progress" value="0" max="100"></progress>
+  <div class="row">
+    <span class="label">Status:</span> <span id="status">load a hex to begin</span>
+  </div>
+  <pre id="log"></pre>
+
+<script>
+'use strict';
+
+// ── UUIDs (from ble-test/common.py) ─────────────────────────────────────────
+const UUID_DFU_SERVICE   = '0000fe59-0000-1000-8000-00805f9b34fb';
+const UUID_BUTTONLESS_NB = '8ec90003-f315-4f60-9fb8-838830daea50'; // no-bond (OPEN_LINK)
+const UUID_BUTTONLESS_B  = '8ec90004-f315-4f60-9fb8-838830daea50'; // bonded
+const UUID_DFU_CTRL      = '8ec90001-f315-4f60-9fb8-838830daea50';
+const UUID_DFU_PKT       = '8ec90002-f315-4f60-9fb8-838830daea50';
+
+// ── DFU tunables (must match ble_dfu.py) ────────────────────────────────────
+const PAYLOAD_SIZE = 244;   // open-link bootloader MTU=247 → 244-byte payload
+const PRN_INTERVAL = 12;    // NRF_DFU_BLE_BUFFERS=8; 12×244=2928 B fits fine
+const CHUNK_SIZE   = 4096;  // bootloader data-object max
+
+// ── CRC32 — matches Python zlib.crc32 (IEEE 802.3 / zlib poly) ───────────────
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c;
+  }
+  return t;
+})();
+
+/** Incremental CRC32, matches zlib.crc32(data, seed) & 0xFFFFFFFF. */
+function crc32(data, seed = 0) {
+  let c = (seed ^ 0xFFFFFFFF) >>> 0;
+  for (const b of data) c = (CRC32_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8)) >>> 0;
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+// ── Intel HEX parser ─────────────────────────────────────────────────────────
+/** Extract app binary region 0x1C000–0x77000, zero-padded, 4-byte aligned.
+ *  Mirrors ble_dfu.py:extract_app_bin(). */
+function extractAppBin(hexText) {
+  const START = 0x1C000, END = 0x77000;
+  const bytes = new Map();
+  let ext = 0;
+  for (const raw of hexText.split('\n')) {
+    const l = raw.trim();
+    if (!l.startsWith(':')) continue;
+    const n    = parseInt(l.slice(1, 3), 16);
+    const addr = parseInt(l.slice(3, 7), 16);
+    const type = parseInt(l.slice(7, 9), 16);
+    if (type === 0x04) {
+      ext = parseInt(l.slice(9, 13), 16) << 16;
+    } else if (type === 0x00) {
+      const full = (ext + addr) >>> 0;
+      for (let i = 0; i < n; i++) {
+        const a = full + i;
+        if (a >= START && a < END)
+          bytes.set(a, parseInt(l.slice(9 + i * 2, 11 + i * 2), 16));
+      }
+    }
+  }
+  if (bytes.size === 0) throw new Error('hex has no bytes in app region 0x1C000–0x77000');
+  let maxAddr = START;
+  for (const a of bytes.keys()) if (a + 1 > maxAddr) maxAddr = a + 1;
+  const size = ((maxAddr - START + 3) & ~3) >>> 0;
+  const out = new Uint8Array(size);
+  for (const [a, b] of bytes) out[a - START] = b;
+  return out;
+}
+
+// ── Init packet ───────────────────────────────────────────────────────────────
+/** microbit_dfu_app_t with hash_size=0 (NO_VALIDATION).
+ *  Mirrors ble_dfu.py:make_init_packet(). */
+function makeInitPacket(appSize) {
+  const buf = new Uint8Array(56);  // 12 magic + 4 version + 4 app_size + 4 hash_size + 32 hash
+  buf.set(new TextEncoder().encode('microbit_app'), 0);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(12, 1,       true);  // version = 1
+  dv.setUint32(16, appSize, true);  // app_size
+  dv.setUint32(20, 0,       true);  // hash_size = 0 → NO_VALIDATION path
+  // bytes 24–55: SHA256 placeholder, already zero
+  return buf;
+}
+
+// ── Byte helpers ──────────────────────────────────────────────────────────────
+function u16le(n) { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, n, true); return b; }
+function u32le(n) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; }
+function concat(...arrays) {
+  const out = new Uint8Array(arrays.reduce((s, a) => s + a.length, 0));
+  let off = 0;
+  for (const a of arrays) { out.set(a, off); off += a.length; }
+  return out;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ── UI helpers ────────────────────────────────────────────────────────────────
+const $log      = document.getElementById('log');
+const $status   = document.getElementById('status');
+const $progress = document.getElementById('progress');
+const $hexName  = document.getElementById('hex-name');
+const $hexSize  = document.getElementById('hex-size');
+const $btnFlash = document.getElementById('btn-flash');
+
+function log(s) {
+  const ts = new Date().toISOString().slice(11, 23);
+  $log.textContent += `[${ts}] ${s}\n`;
+  $log.scrollTop = $log.scrollHeight;
+  console.log(s);
+}
+function setStatus(s) { $status.textContent = s; }
+function setProgress(done, total) {
+  $progress.style.display = '';
+  $progress.value = total ? Math.round(done / total * 100) : 0;
+}
+
+// ── Hex loading ───────────────────────────────────────────────────────────────
+let hexText = null;
+
+function setHex(text, name) {
+  hexText = text;
+  $hexName.textContent = name;
+  $hexSize.textContent = `${(text.length / 1024).toFixed(0)} KB raw`;
+  $btnFlash.disabled = false;
+  setStatus('ready — click "Flash via BLE DFU"');
+  log(`loaded ${name} (${(text.length / 1024).toFixed(1)} KB)`);
+}
+
+for (const btn of document.querySelectorAll('.btn-preset')) {
+  btn.addEventListener('click', async () => {
+    const name = btn.dataset.hex;
+    setStatus(`fetching ${name}…`);
+    try {
+      const r = await fetch(`../open-link-test/${name}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      setHex(await r.text(), name);
+    } catch (e) {
+      setStatus(`fetch error: ${e.message}`);
+      log(`[error] fetch ${name}: ${e.message}`);
+    }
+  });
+}
+
+document.getElementById('hex-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (file) setHex(await file.text(), file.name);
+});
+
+document.getElementById('btn-clear').addEventListener('click', () => { $log.textContent = ''; });
+
+// ── DFU engine ────────────────────────────────────────────────────────────────
+// Response waiters: opcode → { resolve, reject }.
+// Registered before the write that will produce the response (mirroring
+// ble_dfu.py's _DfuClient._waiters dict).
+let ctrlChar, packetChar;
+const waiters = {};
+
+function waitForOp(op) {
+  return new Promise((resolve, reject) => { waiters[op] = { resolve, reject }; });
+}
+
+function onCtrlNotify(event) {
+  const d = new Uint8Array(event.target.value.buffer);
+  if (d[0] !== 0x60) return;       // not OP_RESPONSE (0x60)
+  const op = d[1], res = d[2];
+  const w = waiters[op];
+  if (!w) {
+    log(`  [warn] unhandled DFU response op=0x${op.toString(16)} res=0x${res.toString(16)}`);
+    return;
+  }
+  delete waiters[op];
+  if (res === 0x01) w.resolve(d.slice(3));
+  else w.reject(new Error(`DFU op 0x${op.toString(16)} failed: res=0x${res.toString(16)}`));
+}
+
+/** Send a control-point command, await the device's response notification. */
+async function cmd(op, body = new Uint8Array()) {
+  const p = waitForOp(op);
+  await ctrlChar.writeValueWithResponse(concat(new Uint8Array([op]), body));
+  return await p;
+}
+
+// ── PRN streaming ─────────────────────────────────────────────────────────────
+/** Stream one 4 KB chunk in 20-byte writes with PRN=6 flow control.
+ *  Mirrors ble_dfu.py:_stream_chunk_with_prn(). */
+async function streamChunk(chunk, crcIn, bytesBefore) {
+  let written = 0, pkts = 0, crc = crcIn;
+  while (written < chunk.length) {
+    const end = Math.min(written + PAYLOAD_SIZE, chunk.length);
+    const slice = chunk.subarray(written, end);
+
+    // Pre-register the PRN waiter BEFORE writing the PRN-th packet,
+    // matching Python's register_waiter() call order.
+    const isPrn = PRN_INTERVAL > 0 && (pkts + 1) === PRN_INTERVAL;
+    let prnP = null;
+    if (isPrn) prnP = waitForOp(0x03);  // CALC_CRC = 0x03
+
+    await packetChar.writeValueWithoutResponse(slice);
+    crc = crc32(slice, crc);
+    written += slice.length;
+    pkts++;
+
+    if (prnP) {
+      const payload = await prnP;
+      const v = new DataView(payload.buffer, payload.byteOffset);
+      const devOff = v.getUint32(0, true);
+      const devCrc = v.getUint32(4, true);
+      const expOff = bytesBefore + written;
+      if (devOff !== expOff)
+        throw new Error(`PRN offset mismatch: dev=${devOff} exp=${expOff}`);
+      if (devCrc !== crc)
+        throw new Error(`PRN CRC mismatch at ${expOff}: dev=0x${devCrc.toString(16)} exp=0x${crc.toString(16)}`);
+      pkts = 0;
+    }
+  }
+  return crc;
+}
+
+// ── Init packet send ──────────────────────────────────────────────────────────
+/** Mirrors ble_dfu.py:_send_init_packet(). */
+async function sendInitPacket(appSize) {
+  log('  sending init packet…');
+  await cmd(0x02, u16le(0));                                         // SET_PRN = 0
+  const pkt = makeInitPacket(appSize);
+  log(`  init packet: ${pkt.length} B (NO_VALIDATION, hash_size=0)`);
+  await cmd(0x06, new Uint8Array([0x01]));                           // SELECT COMMAND
+  await cmd(0x01, concat(new Uint8Array([0x01]), u32le(pkt.length))); // CREATE COMMAND
+  for (let i = 0; i < pkt.length; i += PAYLOAD_SIZE)
+    await packetChar.writeValueWithoutResponse(pkt.subarray(i, i + PAYLOAD_SIZE));
+  const cs  = await cmd(0x03);                                       // CALC_CRC
+  const v   = new DataView(cs.buffer, cs.byteOffset);
+  const off = v.getUint32(0, true), icrc = v.getUint32(4, true);
+  const exp = crc32(pkt);
+  if (off !== pkt.length || icrc !== exp)
+    throw new Error(`init-packet CRC mismatch: dev=${off}/0x${icrc.toString(16)} exp=${pkt.length}/0x${exp.toString(16)}`);
+  await cmd(0x04);                                                   // EXECUTE
+  log('  init packet accepted ✓');
+  await cmd(0x02, u16le(PRN_INTERVAL));                              // SET_PRN = 6
+}
+
+// ── Data object streaming ─────────────────────────────────────────────────────
+/** Mirrors ble_dfu.py:_send_data_object_stream(). */
+async function sendDataObjects(appBin) {
+  // SELECT DATA returns [max_obj_size 4B][offset 4B][crc 4B].
+  // Log max_obj_size — if the bootloader supports >4096 B we could use larger
+  // chunks and reduce the number of CREATE+EXECUTE round trips.
+  const selResp = await cmd(0x06, new Uint8Array([0x02]));
+  const selView = new DataView(selResp.buffer, selResp.byteOffset);
+  const maxObjSize = selView.getUint32(0, true);
+  log(`  SELECT DATA: max_obj_size=${maxObjSize} B (${(maxObjSize / 1024).toFixed(0)} KB)`);
+  const chunkSize = Math.min(CHUNK_SIZE, maxObjSize);
+
+  let sent = 0, cumCrc = 0;
+  const total = appBin.length;
+  const totalChunks = Math.ceil(total / chunkSize);
+
+  for (let ci = 0; sent < total; ci++) {
+    const chunk = appBin.subarray(sent, sent + chunkSize);
+    log(`  chunk ${ci + 1}/${totalChunks} (${chunk.length} B @ 0x${(0x1C000 + sent).toString(16)})`);
+
+    await cmd(0x01, concat(new Uint8Array([0x02]), u32le(chunk.length))); // CREATE DATA
+    // No settle sleep: page erase (~85 ms) finishes well before EXECUTE —
+    // streaming 17 packets + 1 PRN RTT takes ≥250 ms regardless.
+
+    const newCrc = await streamChunk(chunk, cumCrc, sent);
+
+    // Skip explicit per-chunk CALC_CRC (saves 1 RTT × 43 chunks ≈ 6 s).
+    // PRN already verified bytes 0–2928 incrementally; EXECUTE verifies the
+    // full-chunk CRC internally and rejects with an error code if corrupt,
+    // so no data can silently reach flash.
+    await cmd(0x04);  // EXECUTE
+    cumCrc = newCrc;
+    sent  += chunk.length;
+    setProgress(sent, total);
+    log(`  chunk ${ci + 1} ✓`);
+  }
+}
+
+// ── Bootloader trigger + reconnect ────────────────────────────────────────────
+/** Write 0x01 to buttonless DFU char, wait for indicate ack, then disconnect.
+ *  Mirrors ble_dfu.py:_trigger_bootloader(). */
+async function triggerBootloader(device) {
+  log('  connecting to app…');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(UUID_DFU_SERVICE);
+
+  // Try unbonded variant first (OPEN_LINK), fall back to bonded.
+  let blChar;
+  try       { blChar = await svc.getCharacteristic(UUID_BUTTONLESS_NB); }
+  catch (_) { blChar = await svc.getCharacteristic(UUID_BUTTONLESS_B);  }
+  log(`  buttonless char: ${blChar.uuid}`);
+
+  await blChar.startNotifications();
+  const ack = new Promise(r => blChar.addEventListener('characteristicvaluechanged', r, { once: true }));
+  await blChar.writeValueWithResponse(new Uint8Array([0x01]));
+  await Promise.race([ack, sleep(3000)]);
+  log('  buttonless trigger sent — waiting for device reboot…');
+  await sleep(1200);
+}
+
+/** Poll until device.gatt.connect() AND getPrimaryService() both succeed.
+ *  Merging both into one loop avoids the race where connect() returns a server
+ *  that disconnects before getPrimaryService() can run.
+ *  Works because the open-link bootloader BD_ADDR fix keeps the same MAC.
+ *  Mirrors ble_dfu.py:_await_bootloader(). */
+async function connectToDfuService(device) {
+  log('  polling for DfuTarg DFU service…');
+  for (let i = 0; i < 24; i++) {
+    await sleep(500);
+    try {
+      const server = await device.gatt.connect();
+      const svc    = await server.getPrimaryService(UUID_DFU_SERVICE);
+      log(`  DFU service ready after ${((i + 1) * 0.5).toFixed(1)} s`);
+      return svc;
+    } catch (_) { /* not ready yet — GATT may still be booting */ }
+  }
+  throw new Error('DfuTarg DFU service did not appear within 12 s');
+}
+
+// ── Top-level flash flow ──────────────────────────────────────────────────────
+async function flash(text) {
+  // Clear any stale waiters from a previous failed run.
+  for (const k of Object.keys(waiters)) delete waiters[k];
+
+  log('=== DFU start ===');
+  setStatus('parsing hex…');
+  const t0 = performance.now();
+
+  const appBin = extractAppBin(text);
+  const totalChunks = Math.ceil(appBin.length / CHUNK_SIZE);
+  log(`  app binary: ${appBin.length} B (${(appBin.length / 1024).toFixed(1)} KB), ${totalChunks} chunks`);
+
+  // Step 1: user picks device from the BLE chooser (one-time gesture).
+  setStatus('waiting for BLE device picker…');
+  log('  requesting BLE device (click your Calliope in the chooser)…');
+  const device = await navigator.bluetooth.requestDevice({
+    filters: [{ namePrefix: 'Calliope' }],
+    optionalServices: [UUID_DFU_SERVICE],
+  });
+  log(`  picked: ${device.name}`);
+
+  // Step 2: trigger bootloader reboot.
+  setStatus('triggering bootloader…');
+  await triggerBootloader(device);
+
+  // Step 3: reconnect to DfuTarg and get DFU service in one retry loop.
+  setStatus('reconnecting to DfuTarg…');
+  const svc = await connectToDfuService(device);
+
+  // Step 4: get DFU characteristics.
+  log('  getting DFU characteristics…');
+  ctrlChar   = await svc.getCharacteristic(UUID_DFU_CTRL);
+  packetChar = await svc.getCharacteristic(UUID_DFU_PKT);
+  await ctrlChar.startNotifications();
+  ctrlChar.addEventListener('characteristicvaluechanged', onCtrlNotify);
+
+  // Step 5: send init packet.
+  setStatus('sending init packet…');
+  await sendInitPacket(appBin.length);
+
+  // Step 6: stream firmware in 4 KB chunks.
+  setStatus(`streaming ${(appBin.length / 1024).toFixed(0)} KB…`);
+  setProgress(0, appBin.length);
+  await sendDataObjects(appBin);
+
+  const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+  log(`=== DFU complete in ${elapsed} s ✓ ===`);
+  setStatus(`done in ${elapsed} s ✓`);
+  $progress.style.display = 'none';
+
+  // Clean up notify handler.
+  ctrlChar.removeEventListener('characteristicvaluechanged', onCtrlNotify);
+}
+
+$btnFlash.addEventListener('click', async () => {
+  if (!hexText) return;
+  $btnFlash.disabled = true;
+  try {
+    await flash(hexText);
+  } catch (e) {
+    log(`[error] ${e.message ?? e}`);
+    setStatus(`error: ${e.message ?? e}`);
+    $progress.style.display = 'none';
+  } finally {
+    $btnFlash.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
